@@ -107,16 +107,22 @@ impl Database {
         queries::get_session_mtime(&self.conn, session_id)
     }
 
-    pub fn fts_search(&self, query: &str, limit: usize) -> Result<Vec<queries::FtsResult>> {
-        queries::fts_search(&self.conn, query, limit)
+    pub fn fts_search(
+        &self,
+        query: &str,
+        limit: usize,
+        filter: &queries::SessionFilter,
+    ) -> Result<Vec<queries::FtsResult>> {
+        queries::fts_search(&self.conn, query, limit, filter)
     }
 
     pub fn vec_search(
         &self,
         query_embedding: &[f32],
         limit: usize,
+        filter: &queries::SessionFilter,
     ) -> Result<Vec<queries::VecResult>> {
-        queries::vec_search(&self.conn, query_embedding, limit)
+        queries::vec_search(&self.conn, query_embedding, limit, filter)
     }
 
     pub fn get_session(&self, session_id: &str) -> Result<Option<queries::SessionRow>> {

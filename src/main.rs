@@ -13,7 +13,7 @@ use colored::Colorize;
 
 use cli::{Cli, Commands};
 use config::Config;
-use db::Database;
+use db::{queries, Database};
 
 fn main() -> Result<()> {
     env_logger::init();
@@ -55,7 +55,7 @@ fn main() -> Result<()> {
             let query = query_parts.join(" ");
             cmd_search(cli::SearchArgs {
                 query,
-                days: 30,
+                days: None,
                 project: None,
                 limit: 20,
                 no_tui,
@@ -100,6 +100,12 @@ fn cmd_search(args: cli::SearchArgs) -> Result<()> {
         embedder.as_mut()
     };
 
+    // Scope candidate generation to matching sessions (no-op when both flags are absent)
+    let filter = queries::SessionFilter {
+        days: args.days,
+        project: args.project,
+    };
+
     // Perform hybrid search
     let results = search::hybrid_search(
         &db,
@@ -112,6 +118,7 @@ fn cmd_search(args: cli::SearchArgs) -> Result<()> {
         config.recency_halflife,
         &config.exclude_projects,
         args.exact,
+        &filter,
     )?;
 
     if results.is_empty() {
@@ -120,7 +127,11 @@ fn cmd_search(args: cli::SearchArgs) -> Result<()> {
             "Info:".blue(),
             args.query
         );
-        eprintln!("Try running `ccsearch index` first, or broaden your search.");
+        if filter.is_active() {
+            eprintln!("Filters were active. Retry without --days/--project to search all sessions.");
+        } else {
+            eprintln!("Try running `ccsearch index` first, or broaden your search.");
+        }
         return Ok(());
     }
 

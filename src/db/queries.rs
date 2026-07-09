@@ -20,6 +20,69 @@ pub struct VecResult {
     pub distance: f64,
 }
 
+/// The RFC3339 instant `days` before now, or `None` when the window reaches
+/// past the representable range of a `DateTime` and so excludes nothing.
+fn days_cutoff(days: u32) -> Option<String> {
+    chrono::Duration::try_days(days as i64)
+        .and_then(|window| chrono::Utc::now().checked_sub_signed(window))
+        .map(|cutoff| cutoff.to_rfc3339())
+}
+
+/// Restricts a search to a subset of sessions.
+///
+/// Applied inside the FTS and vector queries rather than to their output, so
+/// candidate generation is already scoped and per-modality limits are spent
+/// only on eligible sessions.
+#[derive(Debug, Clone, Default)]
+pub struct SessionFilter {
+    /// Only sessions created within the last N days.
+    pub days: Option<u32>,
+    /// Only sessions whose project_path contains this substring.
+    pub project: Option<String>,
+}
+
+impl SessionFilter {
+    pub fn is_active(&self) -> bool {
+        self.days.is_some() || self.project.is_some()
+    }
+
+    /// Builds a `session_id IN (SELECT ...)` clause, or `None` when nothing is
+    /// excluded — in which case `params` and `next_idx` are left untouched.
+    ///
+    /// Binds are appended to `params`; `next_idx` tracks the next free `?N`
+    /// slot so this composes with the caller's own parameters. Predicates
+    /// mirror `list_sessions` so both commands scope identically.
+    fn id_clause(
+        &self,
+        next_idx: &mut usize,
+        params: &mut Vec<Box<dyn rusqlite::types::ToSql>>,
+    ) -> Option<String> {
+        let mut predicates = String::new();
+
+        // A window too large to represent excludes nothing, so it adds no predicate.
+        if let Some(cutoff) = self.days.and_then(days_cutoff) {
+            predicates.push_str(&format!(" AND created_at >= ?{}", next_idx));
+            params.push(Box::new(cutoff));
+            *next_idx += 1;
+        }
+
+        if let Some(project) = &self.project {
+            predicates.push_str(&format!(" AND project_path LIKE ?{}", next_idx));
+            params.push(Box::new(format!("%{}%", project)));
+            *next_idx += 1;
+        }
+
+        if predicates.is_empty() {
+            return None;
+        }
+
+        Some(format!(
+            "session_id IN (SELECT session_id FROM sessions WHERE 1=1{})",
+            predicates
+        ))
+    }
+}
+
 /// Full session row from the database
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct SessionRow {
@@ -168,7 +231,12 @@ pub fn get_session_mtime(conn: &Connection, session_id: &str) -> Result<Option<i
 
 /// BM25 full-text search using FTS5.
 /// Uses chunk-based search if chunks are available, falls back to session-level.
-pub fn fts_search(conn: &Connection, query: &str, limit: usize) -> Result<Vec<FtsResult>> {
+pub fn fts_search(
+    conn: &Connection,
+    query: &str,
+    limit: usize,
+    filter: &SessionFilter,
+) -> Result<Vec<FtsResult>> {
     let has_chunks: bool = conn
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM chunks LIMIT 1)",
@@ -177,44 +245,43 @@ pub fn fts_search(conn: &Connection, query: &str, limit: usize) -> Result<Vec<Ft
         )
         .unwrap_or(false);
 
-    if has_chunks {
+    let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = vec![Box::new(query.to_string())];
+    let mut param_idx = 2;
+
+    let mut sql = if has_chunks {
         // Search chunks, group by session_id (best rank per session)
-        let mut stmt = conn.prepare(
+        String::from(
             "SELECT session_id, MIN(rank) as best_rank
              FROM chunks_fts
-             WHERE chunks_fts MATCH ?1
-             GROUP BY session_id
-             ORDER BY best_rank
-             LIMIT ?2",
-        )?;
+             WHERE chunks_fts MATCH ?1",
+        )
+    } else {
+        // Fall back to session-level search
+        String::from(
+            "SELECT session_id, rank
+             FROM sessions_fts
+             WHERE sessions_fts MATCH ?1",
+        )
+    };
 
-        let rows = stmt.query_map(params![query, limit as i64], |row| {
-            Ok(FtsResult {
-                session_id: row.get(0)?,
-                rank: row.get(1)?,
-            })
-        })?;
-
-        let mut results = Vec::new();
-        for row in rows {
-            match row {
-                Ok(r) => results.push(r),
-                Err(e) => log::warn!("FTS chunk query error: {}", e),
-            }
-        }
-        return Ok(results);
+    if let Some(clause) = filter.id_clause(&mut param_idx, &mut param_values) {
+        sql.push_str(" AND ");
+        sql.push_str(&clause);
     }
 
-    // Fall back to session-level search
-    let mut stmt = conn.prepare(
-        "SELECT session_id, rank
-         FROM sessions_fts
-         WHERE sessions_fts MATCH ?1
-         ORDER BY rank
-         LIMIT ?2",
-    )?;
+    if has_chunks {
+        sql.push_str(" GROUP BY session_id ORDER BY best_rank");
+    } else {
+        sql.push_str(" ORDER BY rank");
+    }
+    sql.push_str(&format!(" LIMIT ?{}", param_idx));
+    param_values.push(Box::new(limit as i64));
 
-    let rows = stmt.query_map(params![query, limit as i64], |row| {
+    let mut stmt = conn.prepare(&sql)?;
+    let params_refs: Vec<&dyn rusqlite::types::ToSql> =
+        param_values.iter().map(|p| p.as_ref()).collect();
+
+    let rows = stmt.query_map(params_refs.as_slice(), |row| {
         Ok(FtsResult {
             session_id: row.get(0)?,
             rank: row.get(1)?,
@@ -232,12 +299,31 @@ pub fn fts_search(conn: &Connection, query: &str, limit: usize) -> Result<Vec<Ft
     Ok(results)
 }
 
+/// Builds `SELECT session_id, embedding FROM <table>` scoped by `filter`.
+/// `table` is always a literal from the caller, never user input.
+fn embedding_query(
+    table: &str,
+    filter: &SessionFilter,
+) -> (String, Vec<Box<dyn rusqlite::types::ToSql>>) {
+    let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
+    let mut param_idx = 1;
+
+    let mut sql = format!("SELECT session_id, embedding FROM {}", table);
+    if let Some(clause) = filter.id_clause(&mut param_idx, &mut param_values) {
+        sql.push_str(" WHERE ");
+        sql.push_str(&clause);
+    }
+
+    (sql, param_values)
+}
+
 /// Vector similarity search — loads embeddings and computes cosine similarity in Rust.
 /// Uses chunk embeddings if available, falls back to session embeddings.
 pub fn vec_search(
     conn: &Connection,
     query_embedding: &[f32],
     limit: usize,
+    filter: &SessionFilter,
 ) -> Result<Vec<VecResult>> {
     let has_chunk_embeddings: bool = conn
         .query_row(
@@ -248,10 +334,12 @@ pub fn vec_search(
         .unwrap_or(false);
 
     if has_chunk_embeddings {
-        let mut stmt =
-            conn.prepare("SELECT session_id, embedding FROM chunk_embeddings")?;
+        let (sql, param_values) = embedding_query("chunk_embeddings", filter);
+        let mut stmt = conn.prepare(&sql)?;
+        let params_refs: Vec<&dyn rusqlite::types::ToSql> =
+            param_values.iter().map(|p| p.as_ref()).collect();
 
-        let rows = stmt.query_map([], |row| {
+        let rows = stmt.query_map(params_refs.as_slice(), |row| {
             let session_id: String = row.get(0)?;
             let blob: Vec<u8> = row.get(1)?;
             Ok((session_id, blob))
@@ -287,9 +375,12 @@ pub fn vec_search(
     }
 
     // Fall back to session-level embeddings
-    let mut stmt = conn.prepare("SELECT session_id, embedding FROM session_embeddings")?;
+    let (sql, param_values) = embedding_query("session_embeddings", filter);
+    let mut stmt = conn.prepare(&sql)?;
+    let params_refs: Vec<&dyn rusqlite::types::ToSql> =
+        param_values.iter().map(|p| p.as_ref()).collect();
 
-    let rows = stmt.query_map([], |row| {
+    let rows = stmt.query_map(params_refs.as_slice(), |row| {
         let session_id: String = row.get(0)?;
         let blob: Vec<u8> = row.get(1)?;
         Ok((session_id, blob))
@@ -364,10 +455,9 @@ pub fn list_sessions(
     let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
     let mut param_idx = 1;
 
-    if let Some(days) = days {
-        let cutoff = chrono::Utc::now() - chrono::Duration::days(days as i64);
+    if let Some(cutoff) = days.and_then(days_cutoff) {
         sql.push_str(&format!(" AND created_at >= ?{}", param_idx));
-        param_values.push(Box::new(cutoff.to_rfc3339()));
+        param_values.push(Box::new(cutoff));
         param_idx += 1;
     }
 

@@ -4,7 +4,7 @@ pub mod vector;
 
 use anyhow::Result;
 
-use crate::db::queries::SessionRow;
+use crate::db::queries::{SessionFilter, SessionRow};
 use crate::db::Database;
 use crate::indexer::embedder::Embedder;
 
@@ -32,13 +32,14 @@ pub fn hybrid_search(
     recency_halflife: f64,
     exclude_projects: &[String],
     exact: bool,
+    filter: &SessionFilter,
 ) -> Result<Vec<SearchResult>> {
     // BM25 search (uses chunks if available, falls back to sessions)
-    let bm25_results = bm25::search(db, query, limit * 2, exact)?;
+    let bm25_results = bm25::search(db, query, limit * 2, exact, filter)?;
 
     // Vector search (uses chunk embeddings if available, falls back to session embeddings)
     let vec_results = if let Some(embedder) = embedder {
-        vector::search(db, embedder, query, limit * 2)?
+        vector::search(db, embedder, query, limit * 2, filter)?
     } else {
         Vec::new()
     };

@@ -1,10 +1,16 @@
 use anyhow::Result;
 
-use crate::db::queries::FtsResult;
+use crate::db::queries::{FtsResult, SessionFilter};
 use crate::db::Database;
 
 /// Performs BM25 keyword search using SQLite FTS5
-pub fn search(db: &Database, query: &str, limit: usize, exact: bool) -> Result<Vec<FtsResult>> {
+pub fn search(
+    db: &Database,
+    query: &str,
+    limit: usize,
+    exact: bool,
+    filter: &SessionFilter,
+) -> Result<Vec<FtsResult>> {
     let sanitized = if exact {
         build_fts5_phrase(query)
     } else {
@@ -15,7 +21,7 @@ pub fn search(db: &Database, query: &str, limit: usize, exact: bool) -> Result<V
         return Ok(Vec::new());
     }
 
-    db.fts_search(&sanitized, limit)
+    db.fts_search(&sanitized, limit, filter)
 }
 
 /// Builds a valid FTS5 MATCH query from a natural language query string.

@@ -32,9 +32,9 @@ pub struct SearchArgs {
     /// Search query
     pub query: String,
 
-    /// Only search sessions from the last N days
-    #[arg(long, default_value_t = 30)]
-    pub days: u32,
+    /// Only search sessions from the last N days (default: all time)
+    #[arg(long)]
+    pub days: Option<u32>,
 
     /// Filter to a specific project path
     #[arg(long)]
